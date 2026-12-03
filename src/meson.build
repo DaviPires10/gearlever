@@ -1,30 +1,22 @@
-pkgdatadir = join_paths(get_option('prefix'), get_option('datadir'), meson.project_name())
-moduledir = join_paths(pkgdatadir, 'gearlever')
-gnome = import('gnome')
-
-gnome.compile_resources('gearlever',
-  'gearlever.gresource.xml',
-  gresource_bundle: true,
-  install: true,
-  install_dir: pkgdatadir,
+cargo = find_program('cargo', required: true)
+build_rust = find_program(
+  join_paths(meson.project_source_root(), 'build-aux', 'build-rust.sh'),
 )
 
+rust_manifest = join_paths(meson.project_source_root(), 'Cargo.toml')
+rust_target_dir = join_paths(meson.current_build_dir(), 'cargo-target')
 
-
-python = import('python')
-
-conf = configuration_data()
-conf.set('PYTHON', python.find_installation('python3').full_path())
-conf.set('VERSION', meson.project_version())
-conf.set('localedir', join_paths(get_option('prefix'), get_option('localedir')))
-conf.set('pkgdatadir', pkgdatadir)
-
-configure_file(
-  input: 'gearlever.in',
+gearlever_binary = custom_target(
+  'gearlever',
   output: 'gearlever',
-  configuration: conf,
+  command: [
+    build_rust,
+    rust_manifest,
+    rust_target_dir,
+    '@OUTPUT@',
+  ],
+  build_by_default: true,
+  build_always_stale: true,
   install: true,
-  install_dir: get_option('bindir')
+  install_dir: get_option('bindir'),
 )
-
-install_subdir('.', install_dir: moduledir, exclude_files: ['gearlever.in'])

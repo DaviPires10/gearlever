@@ -1,0 +1,11 @@
+pub mod appimage;
+pub mod cli;
+pub mod config;
+pub mod desktop;
+pub mod hash;
+pub mod http;
+pub mod managers;
+pub mod paths;
+pub mod settings;
+pub mod shell;
+pub mod ui;

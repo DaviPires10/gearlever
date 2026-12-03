@@ -1,0 +1,21 @@
+#!/bin/sh
+#
+# AppRun entry point for the Gear Lever AppImage.
+#
+# The AppImage runtime mounts the AppDir at a random path, so every path used
+# here is derived from the location of this script at runtime.
+
+set -e
+
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$HERE}"
+
+# Expose the bundled executables and data to Gear Lever and to the processes it
+# spawns (e.g. get_appimage_offset, gtk-launch).
+export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
+export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Only needed when additional libraries are bundled in the future.
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+exec "$APPDIR/usr/bin/gearlever" "$@"

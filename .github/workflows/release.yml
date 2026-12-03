@@ -1,4 +1,4 @@
-name: Flatpak Release
+name: AppImage Release
 
 on:
   workflow_dispatch:
@@ -10,25 +10,42 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
-      image: bilelmoussaoui/flatpak-github-actions:gnome-44
+      image: archlinux:latest
       options: --privileged
 
     steps:
-      - uses: actions/checkout@v3
-      - name: Generate release tag
-        id: tag
+      - name: Install build dependencies
         run: |
-          echo "::set-output name=release_tag::$(cat meson.build | grep "\sversion.*" | grep -oE "'([^']+)'" | sed "s/'//g")"
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: gearlever-${{ steps.tag.outputs.release_tag }}-x86_64.flatpak
-          manifest-path: it.mijorus.gearlever.json
+          pacman -Syu --noconfirm --needed \
+            ca-certificates curl git meson ninja gettext glib2 \
+            desktop-file-utils gtk4 libadwaita rust pkgconf \
+            squashfs-tools zsync
+
+      - uses: actions/checkout@v4
+
+      - name: Download appimagetool
+        run: |
+          curl -L -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+
+      - name: Read version
+        id: version
+        run: |
+          version="$(sed -n "s/^ *version: *'\([^']*\)'.*/\1/p" meson.build | head -n 1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: ./build-aux/build-appimage.sh
+
       - name: Publish release package
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ steps.tag.outputs.release_tag }}
-          files: gearlever-${{ steps.tag.outputs.release_tag }}-x86_64.flatpak
+          tag_name: ${{ steps.version.outputs.version }}
+          files: dist/gearlever-${{ steps.version.outputs.version }}-x86_64.AppImage

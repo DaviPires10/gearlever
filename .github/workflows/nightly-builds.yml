@@ -1,31 +1,45 @@
-name: Flatpak Build
+name: AppImage Nightly Build
 
-on: 
+on:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
-      image: bilelmoussaoui/flatpak-github-actions:gnome-44
+      image: archlinux:latest
       options: --privileged
 
     steps:
-      - name: Generate release tag
-        id: tag
+      - name: Install build dependencies
         run: |
-          echo "::set-output name=release_tag::gearlever_nightly_$(date +"%Y.%m.%d_%H-%M")"
-      - uses: actions/checkout@v3
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6.1
-        with:
-          bundle: gearlever.flatpak
-          manifest-path: it.mijorus.gearlever.json
+          pacman -Syu --noconfirm --needed \
+            ca-certificates curl git meson ninja gettext glib2 \
+            desktop-file-utils gtk4 libadwaita rust pkgconf \
+            squashfs-tools zsync
+
+      - uses: actions/checkout@v4
+
+      - name: Download appimagetool
+        run: |
+          curl -L -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+
+      - name: Generate nightly tag
+        id: tag
+        run: echo "tag=gearlever_nightly_$(date +'%Y.%m.%d_%H-%M')" >> "$GITHUB_OUTPUT"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: ./build-aux/build-appimage.sh
+
       - name: Publish pre-release package
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ steps.tag.outputs.release_tag }}
+          tag_name: ${{ steps.tag.outputs.tag }}
           prerelease: true
-          files: gearlever.flatpak
-
+          files: dist/gearlever-*-x86_64.AppImage

@@ -5,7 +5,7 @@
   <img width="150" src="data/icons/hicolor/scalable/apps/it.mijorus.gearlever.svg">
 </p>
 
-<p align="center"><img width="100" src="https://img.shields.io/flathub/downloads/it.mijorus.gearlever"></p>
+<p align="center"><a href="https://github.com/mijorus/gearlever/releases/latest"><img width="180" src="https://img.shields.io/github/v/release/mijorus/gearlever" alt="Latest release"></a></p>
 
 ## Documentation
 https://gearlever.mijorus.it
@@ -21,18 +21,32 @@ https://gearlever.mijorus.it
 - Modern and Fresh UI
 
 ## Download
-<a href="https://flathub.org/apps/details/it.mijorus.gearlever" align="center">
-  <img width="240" src="https://flathub.org/api/badge?svg&locale=en" alt="Get it on Flathub">
-</a>
+
+Grab the latest `gearlever-<version>-<arch>.AppImage` from the
+[releases page](https://github.com/mijorus/gearlever/releases), make it
+executable and run it:
+
+```sh
+chmod +x gearlever-*.AppImage
+./gearlever-*.AppImage
+```
+
+The AppImage bundles Gear Lever's Rust binary and its data files. It requires
+GTK 4 and libadwaita 1.6+ to be available on the host; these are already
+installed on most modern desktops.
+
+To install it for your user, you can use
+[AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) or integrate
+it with Gear Lever itself.
 
 ## CLI
 Starting from version 3.0.0, Gear Lever includes some useful command line tools to manage your AppImages. The CLI uses the same logics as the UI.
 
-Please use `flatpak run it.mijorus.gearlever --help` to get an updated version of this help screen
+Please use `./gearlever-*.AppImage --help` to get an updated version of this help screen
 
 ```sh
-Usage: flatpak run it.mijorus.gearlever [OPTION...]
-# OR gearlever [OPTION...] if using the alias
+Usage: gearlever [OPTION...]
+# OR ./gearlever-*.AppImage [OPTION...]
 
 
 --integrate         Integrate an AppImage file
@@ -48,8 +62,8 @@ Usage: flatpak run it.mijorus.gearlever [OPTION...]
 Use `--json` with the list commands to get machine-readable JSON documents:
 
 ```sh
-gearlever --list-installed --json
-gearlever --list-updates --json
+./gearlever-*.AppImage --list-installed --json
+./gearlever-*.AppImage --list-updates --json
 ```
 
 The documents have `schema_version: 1` and an `installed` or `updates` array.
@@ -61,7 +75,7 @@ is represented by an empty array.
 For an improved user experience, add the following line to your `.bashrc` file
 
 ```sh
-alias gearlever='flatpak run it.mijorus.gearlever'
+alias gearlever='/path/to/gearlever-*.AppImage'
 ```
 
 ##  Support me
@@ -69,47 +83,44 @@ alias gearlever='flatpak run it.mijorus.gearlever'
   <img width="250" src="https://mijorus.it/kofi-support.png">
 </a>
 
-___
-
-Get the [bundle from github](https://github.com/mijorus/gearlever/releases) (no auto-updates)
-```sh
-# From your Downloads folder
-flatpak install --bundle --user gearlever.flatpak
-```
-
 ## Changelog
 [Open changelog](https://gearlever.mijorus.it/changelog)
 
-## Permissions
-
-- `--talk-name=org.freedesktop.Flatpak`: This permission is required in order to open apps and refresh the system menu when a new app is installed; if the user disables this permission manually (eg. with Flatseal), Gear lever should continue to work normally, except you would not be able to open apps directly.
-
-## Preview
-<p align="center">
-  <img width="850" src="https://raw.githubusercontent.com/mijorus/gearlever/master/docs/gearlever3.png">
-</p>
-
 ## Building and running
-- Option #1 (suggested)
 
-  **Open this project with Gnome Builder and press RUN (the play icon on top)**
-
-- Option #2
-  ```sh
-  # Run the app
-  flatpak-builder build/ it.mijorus.gearlever.json --user --force-clean
-  flatpak-builder --run build/ it.mijorus.gearlever.json gearlever
-
-  # Install the app
-  flatpak-builder build/ it.mijorus.gearlever.json --user --install --force-clean
-  ```
-
-## Run CLI tests
-1. Download the latest release here:
-   https://github.com/mijorus/gearlever-test-files
-2. Pleace if under test/
-3. Extract it `tar -xzvf testfiles.tar.gz`
-4. Run:
 ```sh
-python3 -m unittest tests/test_cli.py
+# Build the AppImage
+./build-aux/build-appimage.sh
+
+# Run it
+./dist/gearlever-*-x86_64.AppImage
 ```
+
+The output is written to `dist/`. See the header of
+`build-aux/build-appimage.sh` for the required build dependencies and the
+supported environment variables.
+
+You can also build and run the application directly with meson:
+
+```sh
+meson setup builddir --prefix=/usr
+meson compile -C builddir
+meson install -C builddir
+```
+
+Or with Cargo:
+
+```sh
+cargo build --release
+cargo run --release
+```
+
+## Tests
+
+```sh
+cargo test
+```
+
+The integration tests smoke-test the command-line interface. The AppImage
+integration suite can still be run manually against the test files from
+<https://github.com/mijorus/gearlever-test-files>.

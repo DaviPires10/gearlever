@@ -1,11 +1,11 @@
 
-.flatpak-builder
 build
 builddir
+dist
+*.AppImage
+*.AppDir
 run.sh
-test.py
 install.sh
-.flatpak/*
 
 build-aux/patches
 venv
@@ -13,9 +13,5 @@ venv
 po/*.mo
 
 .idea
-**/__pycache__
-tests/__pycache__
-
-tests/testfiles/*.appimage
-tests/testfiles/*.AppImage
-tests/testfiles.tar.gz
+/target
+data/gschemas.compiled

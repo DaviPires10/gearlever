@@ -2,9 +2,9 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "Run run.sh",
+            "label": "Build AppImage",
             "type": "shell",
-            "command": "${workspaceFolder}/run.sh",
+            "command": "${workspaceFolder}/build-aux/build-appimage.sh",
             "problemMatcher": [],
             "group": {
                 "kind": "build",
