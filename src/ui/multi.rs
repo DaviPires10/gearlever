@@ -9,7 +9,7 @@ use gtk::pango;
 use gtk::prelude::*;
 use libadwaita as adw;
 
-use crate::appimage::{self, AppElement, UpdateLogic};
+use crate::appimage::{self, AppElement};
 use crate::config::Config;
 use crate::managers;
 
@@ -166,7 +166,6 @@ impl MultiInstall {
                     Err(_) => continue,
                 };
 
-                element.update_logic = UpdateLogic::Keep;
                 let _ = appimage::refresh_data(&mut element);
 
                 let ui = ui.clone();

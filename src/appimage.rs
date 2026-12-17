@@ -22,6 +22,7 @@ pub const PROVIDER_NAME: &str = "AppImage";
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum UpdateLogic {
     #[default]
+    Unset,
     Keep,
     Replace,
 }
@@ -93,6 +94,49 @@ pub fn get_appimage_type(path: &Path) -> Result<String> {
     }
 
     Ok("0".to_string())
+}
+
+/// If an AppImage was updated in place, its desktop entry may still hold the
+/// old `X-AppImage-Version`. Refresh it when the binary is newer than the file.
+fn refresh_stale_desktop_version(el: &mut AppElement) {
+    let Some(desktop_path) = el.desktop_file_path.as_deref() else {
+        return;
+    };
+    let Some(mut desktop) = el.desktop.clone() else {
+        return;
+    };
+
+    let appimage_path = Path::new(&el.file_path);
+    let desktop_path = Path::new(desktop_path);
+
+    let (Ok(app_meta), Ok(desktop_meta)) =
+        (fs::metadata(appimage_path), fs::metadata(desktop_path))
+    else {
+        return;
+    };
+    let (Ok(app_modified), Ok(desktop_modified)) = (app_meta.modified(), desktop_meta.modified())
+    else {
+        return;
+    };
+    if app_modified <= desktop_modified {
+        return;
+    }
+
+    let Ok(extracted) = load_metadata(appimage_path) else {
+        return;
+    };
+    let Some(version) = extracted.desktop.as_ref().and_then(|file| file.version()) else {
+        return;
+    };
+    if desktop.version().as_deref() == Some(version.as_str()) {
+        return;
+    }
+
+    desktop.set("Desktop Entry", "X-AppImage-Version", &version);
+    if desktop.write(desktop_path).is_ok() {
+        el.desktop = Some(desktop);
+        el.version = Some(version);
+    }
 }
 
 pub fn list_installed() -> Vec<AppElement> {
@@ -205,6 +249,10 @@ pub fn list_installed() -> Vec<AppElement> {
         }
 
         output.push(element);
+    }
+
+    for element in &mut output {
+        refresh_stale_desktop_version(element);
     }
 
     output
@@ -1023,7 +1071,7 @@ pub fn update_from_url(
     install_file(&mut new_element, config)?;
 
     new_element.updating_from = None;
-    new_element.update_logic = UpdateLogic::Keep;
+    new_element.update_logic = UpdateLogic::Unset;
 
     Ok(Some(new_element))
 }

@@ -238,17 +238,13 @@ fn cmd_integrate(args: &[String], config: &mut Config) -> Result<i32> {
         return Ok(0);
     }
 
-    element.update_logic = UpdateLogic::Keep;
     appimage::refresh_data(&mut element)?;
-
-    if args.iter().any(|arg| arg == "--replace") {
-        element.update_logic = UpdateLogic::Replace;
-    }
 
     let manager = managers::check_url_for_app(&element, config)?;
     let already_installed = appimage::list_installed()
         .into_iter()
         .find(|installed| installed.name == element.name);
+    let replace_requested = args.iter().any(|arg| arg == "--replace");
 
     let assume_yes = args.iter().any(|arg| arg == "-y" || arg == "--yes");
 
@@ -289,17 +285,25 @@ fn cmd_integrate(args: &[String], config: &mut Config) -> Result<i32> {
         if answer.to_lowercase() != "y" {
             return Ok(0);
         }
+    }
 
-        if let Some(installed) = already_installed {
-            let answer = ask(
+    if let Some(installed) = already_installed {
+        let replace = if assume_yes {
+            replace_requested
+        } else {
+            ask(
                 "\nAnother version of this app is already integrated.\nHow do you want to proceed? ((K)eep both/(R)eplace): ",
                 &["k", "r", "K", "R"],
-            );
+            )
+            .to_lowercase()
+                == "r"
+        };
 
-            if answer.to_lowercase() == "r" {
-                element.update_logic = UpdateLogic::Replace;
-                element.updating_from = Some(Box::new(installed));
-            }
+        if replace {
+            element.update_logic = UpdateLogic::Replace;
+            element.updating_from = Some(Box::new(installed));
+        } else {
+            element.update_logic = UpdateLogic::Keep;
         }
     }
 
