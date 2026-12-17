@@ -288,16 +288,28 @@ impl ListPage {
     fn load_icons(&self, elements: Vec<AppElement>, generation: u64) {
         let ui = self.ui();
 
-        std::thread::spawn(move || {
-            for (index, element) in elements.into_iter().enumerate() {
-                let ui = ui.clone();
+        // GTK is main-thread only, so look up theme availability here first.
+        let elements: Vec<(AppElement, bool)> = elements
+            .into_iter()
+            .map(|element| {
+                let theme_available = util::theme_icon_available(&element);
+                (element, theme_available)
+            })
+            .collect();
+
+        // Resolve each icon in its own thread so extracting one large AppImage
+        // cannot delay the icons of all other rows.
+        for (index, (element, theme_available)) in elements.into_iter().enumerate() {
+            let ui = ui.clone();
+
+            std::thread::spawn(move || {
+                let icon = util::icon_for_element_with_theme(&element, theme_available);
 
                 ui.send(move |page| {
                     if page.generation.get() != generation {
                         return;
                     }
 
-                    let icon = util::icon_for_element(&element);
                     let image = util::image_from_spec(&icon);
                     image.set_pixel_size(45);
 
@@ -306,8 +318,8 @@ impl ListPage {
                         util::set_box_child(&row.icon_slot, &image);
                     }
                 });
-            }
-        });
+            });
+        }
     }
 
     fn create_row(&self, element: &AppElement) -> Row {
@@ -417,23 +429,6 @@ impl ListPage {
 
     fn fetch_updates(self: &Rc<Self>) {
         self.update_all_btn.set_visible(false);
-
-        if !http::check_internet(3) {
-            self.updates_btn.set_label("No Connection");
-            self.updates_btn.add_css_class("destructive-action");
-            self.updates_btn.set_sensitive(true);
-
-            let weak = Rc::downgrade(self);
-            glib::timeout_add_seconds_local(3, move || {
-                if let Some(page) = weak.upgrade() {
-                    page.updates_btn.set_label("Check for updates");
-                    page.updates_btn.remove_css_class("destructive-action");
-                }
-                glib::ControlFlow::Break
-            });
-            return;
-        }
-
         self.updates_btn.set_label("Checking updates...");
         self.updates_btn.set_sensitive(false);
 
@@ -446,6 +441,11 @@ impl ListPage {
         let ui = self.ui();
 
         std::thread::spawn(move || {
+            if !http::check_internet(3) {
+                ui.send(move |page| page.no_connection());
+                return;
+            }
+
             let mut available = Vec::new();
 
             for element in elements {
@@ -464,6 +464,21 @@ impl ListPage {
             }
 
             ui.send(move |page| page.complete_updates(available));
+        });
+    }
+
+    fn no_connection(self: &Rc<Self>) {
+        self.updates_btn.set_label("No Connection");
+        self.updates_btn.add_css_class("destructive-action");
+        self.updates_btn.set_sensitive(true);
+
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(3, move || {
+            if let Some(page) = weak.upgrade() {
+                page.updates_btn.set_label("Check for updates");
+                page.updates_btn.remove_css_class("destructive-action");
+            }
+            glib::ControlFlow::Break
         });
     }
 

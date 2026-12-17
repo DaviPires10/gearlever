@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod hash;
 pub mod http;
 pub mod managers;
+pub mod migrate;
 pub mod paths;
 pub mod settings;
 pub mod shell;

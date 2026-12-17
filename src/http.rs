@@ -1,8 +1,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn agent() -> ureq::Agent {
@@ -53,7 +54,12 @@ pub fn head_length(url: &str) -> Result<Option<u64>> {
         .and_then(|value| value.parse::<u64>().ok()))
 }
 
-pub fn download(url: &str, destination: &Path, status_cb: &mut dyn FnMut(f32)) -> Result<u64> {
+pub fn download(
+    url: &str,
+    destination: &Path,
+    status_cb: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<u64> {
     let response = agent()
         .get(url)
         .call()
@@ -73,6 +79,11 @@ pub fn download(url: &str, destination: &Path, status_cb: &mut dyn FnMut(f32)) -
     let mut buffer = [0u8; 64 * 1024];
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(destination);
+            bail!("Download interrupted");
+        }
+
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;

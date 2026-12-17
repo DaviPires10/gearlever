@@ -23,23 +23,91 @@ pub fn theme_has_icon(name: &str) -> bool {
 /// entry usually points at it, but older integrations may only keep the name.
 fn installed_icon(element: &AppElement) -> Option<PathBuf> {
     let desktop_path = element.desktop_file_path.as_deref()?;
-    let stem = Path::new(desktop_path).file_stem()?.to_string_lossy();
-    let icons_folder = crate::settings::appimages_folder().join(".icons");
+    let stem = Path::new(desktop_path).file_stem()?;
+    let icons_folder = if element.file_path.is_empty() {
+        crate::settings::appimages_folder().join(".icons")
+    } else {
+        Path::new(&element.file_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".icons")
+    };
 
-    for extension in ["", ".png", ".svg", ".xpm"] {
-        let candidate = icons_folder.join(format!("{stem}{extension}"));
+    let mut names = vec![stem.to_string_lossy().to_string()];
+    if !element.file_path.is_empty() {
+        if let Some(app_stem) = Path::new(&element.file_path).file_stem() {
+            let app_stem = app_stem.to_string_lossy().to_string();
+            if !names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&app_stem))
+            {
+                names.push(app_stem);
+            }
+        }
+    }
 
-        if candidate.is_file() {
-            return Some(candidate);
+    for name in &names {
+        for extension in ["", ".png", ".svg", ".xpm"] {
+            let candidate = icons_folder.join(format!("{name}{extension}"));
+
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // Older integrations may use a different case for the icon file name.
+    if let Ok(entries) = std::fs::read_dir(&icons_folder) {
+        let lower_names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+
+            let file_stem = path
+                .file_stem()
+                .map(|value| value.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+
+            if lower_names.contains(&file_stem) {
+                return Some(path);
+            }
         }
     }
 
     None
 }
 
+fn desktop_icon_name(element: &AppElement) -> Option<String> {
+    let desktop = element.desktop.as_ref()?;
+    let icon = desktop.icon();
+
+    if icon.is_empty() || icon == "applications-other" || icon.contains('/') {
+        return None;
+    }
+
+    Some(icon)
+}
+
+/// Check the icon theme on the main thread; worker threads must not touch GTK.
+pub fn theme_icon_available(element: &AppElement) -> bool {
+    desktop_icon_name(element)
+        .map(|name| theme_has_icon(&name))
+        .unwrap_or(false)
+}
+
 /// Pick an icon for an AppImage, preferring the `.DirIcon` bundled inside the
 /// AppImage over icon-theme lookups.
 pub fn icon_for_element(element: &AppElement) -> IconSpec {
+    let theme_available = theme_icon_available(element);
+    icon_for_element_with_theme(element, theme_available)
+}
+
+/// Thread-safe icon lookup. `theme_available` must be computed on the main
+/// thread beforehand with `theme_icon_available`.
+pub fn icon_for_element_with_theme(element: &AppElement, theme_available: bool) -> IconSpec {
     if element.installed {
         if let Some(icon) = installed_icon(element) {
             return IconSpec::File(icon);
@@ -54,6 +122,12 @@ pub fn icon_for_element(element: &AppElement) -> IconSpec {
         }
     }
 
+    if theme_available {
+        if let Some(icon) = desktop_icon_name(element) {
+            return IconSpec::Name(icon);
+        }
+    }
+
     if !element.file_path.is_empty() {
         if let Ok(extracted) = appimage::load_metadata(Path::new(&element.file_path)) {
             if let Some(icon) = extracted.icon_file {
@@ -64,22 +138,16 @@ pub fn icon_for_element(element: &AppElement) -> IconSpec {
         }
     }
 
-    if let Some(desktop) = &element.desktop {
-        let icon = desktop.icon();
-
-        if !icon.is_empty() && icon != "applications-other" && theme_has_icon(&icon) {
-            return IconSpec::Name(icon);
-        }
-    }
-
     IconSpec::Missing
 }
 
 pub fn image_from_spec(spec: &IconSpec) -> gtk::Image {
     match spec {
         IconSpec::File(path) => gtk::Image::from_file(path),
-        IconSpec::Name(name) => gtk::Image::from_icon_name(name),
-        IconSpec::Missing => gtk::Image::from_icon_name("gl-application-x-executable-symbolic"),
+        IconSpec::Name(name) if theme_has_icon(name) => gtk::Image::from_icon_name(name),
+        IconSpec::Name(_) | IconSpec::Missing => {
+            gtk::Image::from_icon_name("gl-application-x-executable-symbolic")
+        }
     }
 }
 
@@ -163,7 +231,9 @@ impl<T: 'static> UiChannel<T> {
     where
         F: FnOnce(&Rc<T>) + Send + 'static,
     {
-        let _ = self.sender.send(Box::new(task));
+        // `Sender::send` returns a future: dropping it unsent would lose the
+        // task. The channel is unbounded, so `try_send` always succeeds.
+        let _ = self.sender.try_send(Box::new(task));
     }
 }
 
@@ -227,4 +297,38 @@ pub fn load_css() {
 
 pub fn app_window(widget: &impl IsA<gtk::Widget>) -> Option<gtk::Window> {
     widget.root().and_downcast::<gtk::Window>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Probe {
+        ran: Cell<bool>,
+    }
+
+    #[test]
+    fn ui_channel_runs_tasks_on_main_loop() {
+        let page = Rc::new(Probe {
+            ran: Cell::new(false),
+        });
+        let channel = UiChannel::new(Rc::downgrade(&page));
+        let main_loop = glib::MainLoop::new(None, false);
+        let loop_for_quit = main_loop.clone();
+
+        channel.send(move |page| {
+            page.ran.set(true);
+            loop_for_quit.quit();
+        });
+
+        let loop_for_timeout = main_loop.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            loop_for_timeout.quit();
+            glib::ControlFlow::Break
+        });
+
+        main_loop.run();
+        assert!(page.ran.get(), "UiChannel task never ran");
+    }
 }

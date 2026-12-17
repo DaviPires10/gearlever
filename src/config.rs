@@ -22,7 +22,15 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        Self::load_from(&paths::config_file())
+        let path = paths::config_file();
+        let exists = path.exists();
+        let mut config = Self::load_from(&path);
+
+        if !exists {
+            crate::migrate::run(&mut config);
+        }
+
+        config
     }
 
     pub fn load_from(path: &Path) -> Self {

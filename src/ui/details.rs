@@ -74,6 +74,7 @@ struct LoadedInfo {
     element: AppElement,
     icon: util::IconSpec,
     architecture: Option<String>,
+    appimage_type: Option<String>,
     hashes: Option<(String, String, String)>,
     terminal: bool,
 }
@@ -101,6 +102,7 @@ pub struct Details {
     save_button: RefCell<Option<gtk::Button>>,
     env_container: RefCell<Option<gtk::Box>>,
     env_save_button: RefCell<Option<gtk::Button>>,
+    hash_row: RefCell<Option<adw::ActionRow>>,
     handler: RefCell<Option<Box<dyn Fn(DetailEvent)>>>,
     ui: RefCell<Option<util::UiChannel<Self>>>,
 }
@@ -273,6 +275,7 @@ impl Details {
             save_button: RefCell::new(None),
             env_container: RefCell::new(None),
             env_save_button: RefCell::new(None),
+            hash_row: RefCell::new(None),
             handler: RefCell::new(None),
             ui: RefCell::new(None),
         });
@@ -321,6 +324,27 @@ impl Details {
             if let Some(page) = weak.upgrade() {
                 page.update_clicked();
             }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.banner.connect_button_clicked(move |banner| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            let Some(mut element) = page.element() else {
+                return;
+            };
+
+            let path = std::path::Path::new(&element.file_path);
+            if let Err(error) = appimage::set_trusted(path) {
+                page.show_error(&error.to_string());
+                return;
+            }
+
+            element.trusted = true;
+            page.state.borrow_mut().element = Some(element.clone());
+            banner.set_revealed(false);
+            page.set_element(element);
         });
     }
 
@@ -373,60 +397,94 @@ impl Details {
         *self.save_button.borrow_mut() = None;
         *self.env_container.borrow_mut() = None;
         *self.env_save_button.borrow_mut() = None;
+        *self.hash_row.borrow_mut() = None;
         self.form_rows.borrow_mut().clear();
 
         self.before_load();
 
+        let theme_available = util::theme_icon_available(&element);
         let ui = self.ui();
 
         std::thread::spawn(move || {
-            if element.trusted && !element.installed {
-                let _ = appimage::refresh_data(&mut element);
+            let path = std::path::PathBuf::from(&element.file_path);
+            let mut extracted_icon = None;
+
+            if !element.installed && element.trusted {
+                if let Ok(extracted) = appimage::load_metadata(&path) {
+                    appimage::apply_extracted_data(&mut element, &extracted);
+                    if let Some(icon) = extracted.icon_file {
+                        if icon.is_file() {
+                            extracted_icon = Some(icon);
+                        }
+                    }
+                }
             }
 
             let architecture = element
                 .architecture
                 .clone()
-                .or_else(|| appimage::get_elf_architecture(Path::new(&element.file_path)));
+                .or_else(|| appimage::get_elf_architecture(&path));
+            let appimage_type = appimage::get_appimage_type(&path).ok();
             let terminal = element
                 .desktop
                 .as_ref()
                 .map(|desktop| desktop.terminal())
                 .unwrap_or(false);
 
-            let hashes = if element.installed {
-                None
-            } else {
-                let path = Path::new(&element.file_path);
-                match (
-                    hash::md5_file(path),
-                    hash::sha1_file(path),
-                    hash::sha256_file(path),
-                ) {
-                    (Ok(md5), Ok(sha1), Ok(sha256)) => Some((md5, sha1, sha256)),
-                    _ => None,
+            let icon = if !element.trusted {
+                util::IconSpec::Missing
+            } else if element.installed {
+                util::icon_for_element_with_theme(&element, theme_available)
+            } else if let Some(icon) = extracted_icon {
+                util::IconSpec::File(icon)
+            } else if let Some(desktop) = &element.desktop {
+                let desktop_icon = desktop.icon();
+                if desktop_icon.contains('/') && Path::new(&desktop_icon).is_file() {
+                    util::IconSpec::File(std::path::PathBuf::from(desktop_icon))
+                } else if !desktop_icon.is_empty()
+                    && desktop_icon != "applications-other"
+                    && !desktop_icon.contains('/')
+                {
+                    util::IconSpec::Name(desktop_icon)
+                } else {
+                    util::IconSpec::Missing
                 }
+            } else {
+                util::IconSpec::Missing
             };
 
-            let mut info = LoadedInfo {
+            let info = LoadedInfo {
                 element,
-                icon: util::IconSpec::Missing,
+                icon,
                 architecture,
-                hashes,
+                appimage_type,
+                hashes: None,
                 terminal,
             };
+            let installed = info.element.installed;
 
             ui.send(move |page| {
                 if page.state.borrow().load_id != load_id {
                     return;
                 }
 
-                if info.element.trusted {
-                    info.icon = util::icon_for_element(&info.element);
-                }
-
                 page.complete_load(info);
             });
+
+            if !installed {
+                if let Ok((md5, sha1, sha256)) = hash::hash_file_all(&path) {
+                    ui.send(move |page| {
+                        if page.state.borrow().load_id != load_id {
+                            return;
+                        }
+                        if let Some(row) = page.hash_row.borrow().as_ref() {
+                            row.set_subtitle(&format!(
+                                "md5: {md5}\nsha1: {sha1}\nsha256: {sha256}"
+                            ));
+                        }
+                    });
+                }
+            }
         });
     }
 
@@ -477,9 +535,9 @@ impl Details {
         size.set_label(Some(&util::format_size(info.element.size)));
         self.pills.add(size);
 
-        if let Some(architecture) = &info.architecture {
+        if let Some(appimage_type) = &info.appimage_type {
             let kind = adw::Toggle::new();
-            kind.set_label(Some(&format!("AppImage Type. {architecture}")));
+            kind.set_label(Some(&format!("AppImage Type. {appimage_type}")));
             self.pills.add(kind);
         }
 
@@ -502,6 +560,16 @@ impl Details {
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name("gl-hash-symbolic"));
             info_list.append(&row);
+            *self.hash_row.borrow_mut() = Some(row);
+        } else if !info.element.installed {
+            let row = adw::ActionRow::builder()
+                .title("Hash")
+                .subtitle("Calculating...")
+                .selectable(true)
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name("gl-hash-symbolic"));
+            info_list.append(&row);
+            *self.hash_row.borrow_mut() = Some(row);
         }
 
         if info.element.installed {
@@ -520,11 +588,11 @@ impl Details {
         self.extra.borrow().append(&info_list);
 
         if info.element.installed {
-            let env_group = self.build_env_group(&info.element);
-            self.extra.borrow().append(&env_group);
-
             let group = self.build_update_group(&info.element);
             self.extra.borrow().append(&group);
+
+            let env_group = self.build_env_group(&info.element);
+            self.extra.borrow().append(&env_group);
         }
 
         self.update_status(info.terminal);
@@ -562,7 +630,9 @@ impl Details {
     }
 
     fn show_spinner(&self, visible: bool) {
-        self.spinner_row.set_visible(visible);
+        // Keep the row visible so its margins preserve the gap between the
+        // action buttons and the metadata list, as in the original UI.
+        self.spinner_row.set_visible(true);
         self.spinner.set_visible(visible);
         self.spinner.set_spinning(visible);
     }
@@ -818,6 +888,9 @@ impl Details {
         };
 
         if status == Status::Updating || status == Status::PreparingUpdate {
+            if let Some(manager) = self.state.borrow().manager.as_ref() {
+                manager.cancel();
+            }
             self.state.borrow_mut().status = Status::Installed;
             self.update_status(self.is_terminal());
             return;
@@ -865,6 +938,7 @@ impl Details {
             return;
         }
 
+        manager.reset_cancel();
         self.state.borrow_mut().status = Status::PreparingUpdate;
         self.update_status(self.is_terminal());
         self.update_btn.set_label("Checking updates...");
@@ -905,6 +979,9 @@ impl Details {
                         page.set_element(element);
                     }
                     Ok(None) => {
+                        page.update_status(page.is_terminal());
+                    }
+                    Err(error) if error.to_string() == "Download interrupted" => {
                         page.update_status(page.is_terminal());
                     }
                     Err(error) => {
@@ -1200,6 +1277,7 @@ impl Details {
             embedded: None,
             element: Some(element.clone()),
             config: pairs,
+            cancel: Default::default(),
         })
     }
 
@@ -1335,6 +1413,7 @@ impl Details {
             embedded: manager.embedded.clone(),
             element: manager.element.clone(),
             config: values.clone(),
+            cancel: manager.cancel.clone(),
         };
 
         if let Err(error) = validation_manager.validate() {
@@ -1389,10 +1468,6 @@ impl Details {
     }
 
     fn check_updates(self: &Rc<Self>) {
-        if !http::check_internet(3) {
-            return;
-        }
-
         let manager = self.state.borrow().manager.clone();
 
         let Some(manager) = manager else {
@@ -1407,6 +1482,11 @@ impl Details {
         let ui = self.ui();
 
         std::thread::spawn(move || {
+            if !http::check_internet(3) {
+                ui.send(|page| page.update_btn.set_visible(false));
+                return;
+            }
+
             let result = manager.is_update_available();
 
             ui.send(move |page| match result {
@@ -1540,10 +1620,29 @@ impl Details {
         let weak = Rc::downgrade(self);
         let value_for_key = value_entry.clone();
         key_entry.connect_changed(move |entry| {
-            value_for_key.set_sensitive(!entry.text().is_empty());
-            if let Some(page) = weak.upgrade() {
-                page.env_changed();
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+
+            let key = entry.text();
+            let duplicates = !key.is_empty()
+                && page
+                    .state
+                    .borrow()
+                    .env_rows
+                    .iter()
+                    .filter(|(existing, _)| existing.text() == key)
+                    .count()
+                    > 1;
+
+            if duplicates {
+                entry.add_css_class("error");
+            } else {
+                entry.remove_css_class("error");
             }
+
+            value_for_key.set_sensitive(!key.is_empty() && !duplicates);
+            page.env_changed();
         });
 
         let weak = Rc::downgrade(self);
@@ -1575,8 +1674,15 @@ impl Details {
     }
 
     fn env_changed(&self) {
+        let has_errors = self
+            .state
+            .borrow()
+            .env_rows
+            .iter()
+            .any(|(key, _)| key.has_css_class("error"));
+
         if let Some(save) = self.env_save_button.borrow().as_ref() {
-            save.set_sensitive(true);
+            save.set_sensitive(!has_errors);
         }
     }
 
@@ -1587,12 +1693,16 @@ impl Details {
 
         let mut variables = Vec::new();
 
-        for (key, value) in self.state.borrow().env_rows.iter() {
-            let key = key.text().trim().to_string();
+        for (key_row, value_row) in self.state.borrow().env_rows.iter() {
+            if key_row.has_css_class("error") || value_row.has_css_class("error") {
+                continue;
+            }
+
+            let key = key_row.text().trim().to_string();
             if key.is_empty() {
                 continue;
             }
-            let value = shell::quote(value.text().trim());
+            let value = shell::quote(value_row.text().trim());
             variables.push(format!("{key}={value}"));
         }
 

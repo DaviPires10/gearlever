@@ -79,6 +79,14 @@ pub fn run(args: Vec<String>, version: &str) -> glib::ExitCode {
 
     let state: Rc<RefCell<Option<Rc<window::MainWindow>>>> = Rc::new(RefCell::new(None));
 
+    let state_for_open_action = state.clone();
+    app.add_action(&action("open", move |_app| {
+        if let Some(window) = active_window(&state_for_open_action) {
+            window.open_file_chooser();
+        }
+    }));
+    app.set_accels_for_action("app.open", &["<primary>o"]);
+
     let state_for_activate = state.clone();
     app.connect_activate(move |app| {
         if let Some(window) = active_window(&state_for_activate) {

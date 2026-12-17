@@ -1,9 +1,13 @@
 use anyhow::{anyhow, bail, Context, Result};
+use gtk::glib;
+use gtk::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::config::{self, Config};
 use crate::desktop::DesktopFile;
@@ -153,7 +157,7 @@ pub fn list_installed() -> Vec<AppElement> {
         let description = desktop.comment();
         let size = fs::metadata(&exec_path).map(|meta| meta.len()).unwrap_or(0);
 
-        output.push(AppElement {
+        let element = AppElement {
             name,
             description,
             provider: PROVIDER_NAME.to_string(),
@@ -168,7 +172,39 @@ pub fn list_installed() -> Vec<AppElement> {
             external_folder: !in_default_folder,
             size,
             ..Default::default()
-        });
+        };
+
+        // Several desktop files can point at the same AppImage (for example
+        // after a rename or a manual integration). Show the app only once and
+        // prefer the desktop file whose name matches the AppImage name.
+        let app_stem = exec_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let new_desktop_stem = desktop_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let new_matches = new_desktop_stem == app_stem;
+
+        if let Some(existing) = output
+            .iter_mut()
+            .find(|existing| existing.file_path == element.file_path)
+        {
+            let old_matches = existing
+                .desktop_file_path
+                .as_deref()
+                .and_then(|path| Path::new(path).file_stem())
+                .map(|stem| stem.to_string_lossy().to_lowercase() == app_stem)
+                .unwrap_or(false);
+
+            if new_matches && !old_matches {
+                *existing = element;
+            }
+            continue;
+        }
+
+        output.push(element);
     }
 
     output
@@ -278,15 +314,17 @@ pub fn create_new_element(path: &Path) -> Result<AppElement> {
 
 pub fn refresh_data(el: &mut AppElement) -> Result<()> {
     let extracted = load_metadata(Path::new(&el.file_path))?;
+    apply_extracted_data(el, &extracted);
+    Ok(())
+}
 
+pub fn apply_extracted_data(el: &mut AppElement, extracted: &Extracted) {
     if let Some(desktop) = &extracted.desktop {
         el.name = desktop.name();
         el.description = desktop.comment();
         el.version = desktop.version();
         el.desktop = Some(desktop.clone());
     }
-
-    Ok(())
 }
 
 pub fn set_trusted(path: &Path) -> Result<()> {
@@ -303,11 +341,78 @@ fn remove_special_chars(value: &str) -> String {
         .collect()
 }
 
+/// Turn an application name into a CapitalCamelCase file name part. Existing
+/// capitalisation inside words is kept (e.g. "OpenGOAL" -> "OpenGOAL").
+fn camel_case_name(value: &str) -> String {
+    let mut result = String::new();
+
+    for word in value.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            result.extend(first.to_uppercase());
+            result.extend(chars);
+        }
+    }
+
+    result
+}
+
 fn stem(name: &str) -> String {
     Path::new(name)
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+fn cleanup_duplicate_desktop_files(destination_appimage: &Path, destination_desktop: &Path) {
+    let Ok(entries) = fs::read_dir(paths::applications_dir()) else {
+        return;
+    };
+
+    let target = destination_appimage.to_string_lossy().to_string();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+
+        if path == destination_desktop || !path.is_file() {
+            continue;
+        }
+
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension != "desktop")
+            .unwrap_or(true)
+        {
+            continue;
+        }
+
+        let Ok(desktop) = DesktopFile::from_path(&path) else {
+            continue;
+        };
+
+        let managed = desktop.get("Desktop Entry", "X-AppImage-Name").is_some()
+            || desktop.get("Desktop Entry", "X-AppImage-Version").is_some();
+
+        if !managed {
+            continue;
+        }
+
+        let try_exec = desktop.try_exec();
+        let exec = desktop.exec();
+        let points_to_target = try_exec == target
+            || exec
+                .split_whitespace()
+                .any(|part| part.trim_matches('"') == target);
+
+        if points_to_target {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn upsert(entries: &mut Vec<(String, String)>, key: &str, value: String) {
@@ -377,10 +482,8 @@ pub fn install_file(el: &mut AppElement, config: &mut Config) -> Result<()> {
     let appimage_filename;
     let prefixed_filename;
 
-    if el.update_logic == UpdateLogic::Replace {
-        let previous = previous
-            .as_ref()
-            .ok_or_else(|| anyhow!("Missing element to replace"))?;
+    if el.update_logic == UpdateLogic::Replace && previous.is_some() {
+        let previous = previous.as_ref().expect("previous element checked above");
         appimage_filename = Path::new(&previous.file_path)
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -404,50 +507,47 @@ pub fn install_file(el: &mut AppElement, config: &mut Config) -> Result<()> {
             .unwrap_or_default();
         prefixed_filename = stem(&appimage_filename);
     } else {
-        let mut filename = format!(
-            "gearlever_{}",
-            stem(&source.file_name().unwrap_or_default().to_string_lossy())
-        );
+        let source_stem = stem(&source.file_name().unwrap_or_default().to_string_lossy());
+        let mut base_name = if desktop_name.is_empty() {
+            format!("GearLever{}", camel_case_name(&source_stem))
+        } else {
+            camel_case_name(&desktop_name)
+        };
 
-        if !desktop_name.is_empty() {
-            filename = desktop_name.to_lowercase().replace(' ', "_");
+        if base_name.is_empty() {
+            base_name = "GearLever".to_string();
         }
 
         let mut append_extension = true;
 
         if settings::exec_as_name_for_terminal_apps() && extracted_desktop.terminal() {
             append_extension = false;
-            if filename == "AppDir" {
-                filename = desktop_name.clone();
+            if base_name == "AppDir" && !desktop_name.is_empty() {
+                base_name = camel_case_name(&desktop_name);
             }
         }
 
-        if append_extension {
-            filename = format!("{filename}.appimage");
-        }
-
-        let name_without_extension = filename.clone();
-        filename = remove_special_chars(&filename).to_lowercase();
-
+        let extension = if append_extension { ".AppImage" } else { "" };
         let files_in_destination: Vec<String> = fs::read_dir(&destination_folder)?
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .collect();
 
+        let mut filename = format!("{base_name}{extension}");
         let mut index = 0;
+
         while files_in_destination.contains(&filename) {
             if index == 0 {
-                if let Some(version) = &version {
-                    filename = format!("{name_without_extension}_{}", version.replace('.', "_"));
+                if let Some(version) = version.as_ref().filter(|value| !value.is_empty()) {
+                    filename = format!(
+                        "{base_name}_{}{extension}",
+                        remove_special_chars(version).replace('.', "_")
+                    );
                 } else {
-                    filename = format!("{name_without_extension}_{index}");
+                    filename = format!("{base_name}_{index}{extension}");
                 }
             } else {
-                filename = format!("{name_without_extension}_{index}");
-            }
-
-            if append_extension {
-                filename.push_str(".appimage");
+                filename = format!("{base_name}_{index}{extension}");
             }
 
             index += 1;
@@ -537,12 +637,34 @@ pub fn install_file(el: &mut AppElement, config: &mut Config) -> Result<()> {
         desktop.set(&section, "Exec", &shell::join_command(&action_argv));
     }
 
+    // When several versions of the same app are kept side by side, append the
+    // version (or a short content hash) so their menu entries stay distinct.
+    if el.update_logic == UpdateLogic::Keep {
+        let display_version = version
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                let md5 = if extracted.md5.is_empty() {
+                    hash::md5_file(&source).unwrap_or_default()
+                } else {
+                    extracted.md5.clone()
+                };
+                md5.chars().take(6).collect::<String>()
+            });
+        desktop.set(
+            "Desktop Entry",
+            "Name",
+            &format!("{desktop_name} ({display_version})"),
+        );
+    }
+
     if let Some(version) = &version {
         desktop.set("Desktop Entry", "X-AppImage-Version", version);
     }
     desktop.set("Desktop Entry", "X-AppImage-Name", &desktop_name);
 
     desktop.write(&destination_desktop)?;
+    cleanup_duplicate_desktop_files(&destination_appimage, &destination_desktop);
 
     el.desktop = Some(desktop);
     el.desktop_file_path = Some(destination_desktop.to_string_lossy().to_string());
@@ -782,6 +904,28 @@ fn launch_command(el: &AppElement) -> Result<Command> {
     Ok(command)
 }
 
+#[allow(deprecated)]
+fn show_fuse_dialog() {
+    let dialog = adw::MessageDialog::builder()
+        .heading("Error")
+        .body(
+            "AppImages require FUSE to run. You might still be able to run it with \
+             --appimage-extract-and-run in the command line arguments.\n\nClick the link below \
+             for more information.\n<a href=\"https://github.com/AppImage/AppImageKit/wiki/FUSE\">\
+             https://github.com/AppImage/AppImageKit/wiki/FUSE</a>",
+        )
+        .body_use_markup(true)
+        .build();
+
+    dialog.add_response("close", "Dismiss");
+
+    if let Some(window) = gtk::Application::default().active_window() {
+        dialog.set_transient_for(Some(&window));
+    }
+
+    dialog.present();
+}
+
 /// Launch an AppImage through its desktop entry, or directly when it has not
 /// been integrated yet.
 pub fn launch(el: &AppElement) -> Result<()> {
@@ -795,7 +939,33 @@ pub fn launch(el: &AppElement) -> Result<()> {
         return Ok(());
     }
 
-    let _ = command.spawn()?;
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Show launcher output in the terminal and surface the FUSE error the same
+    // way the Python provider did, without blocking the GTK main thread.
+    std::thread::spawn(move || {
+        let Ok(output) = child.wait_with_output() else {
+            return;
+        };
+
+        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+
+        eprintln!("{text}");
+
+        if text.contains("AppImages require FUSE to run.") {
+            glib::MainContext::default().invoke(show_fuse_dialog);
+        }
+    });
+
     Ok(())
 }
 
@@ -968,42 +1138,33 @@ fn extract_appimage(file: &Path) -> Result<PathBuf> {
         let _ = fs::remove_dir_all(&squashfs_root);
     }
 
-    let seven_zip_works = run_extractor(Command::new("7zz").args([
-        "t".to_string(),
-        file_path.clone(),
-        "-y".to_string(),
-        "-bso0".to_string(),
-        "-bsp0".to_string(),
-    ]));
+    // Skip `7zz t`: it scans the whole AppImage and is very slow on large
+    // files. `7zz x` with patterns is fast and fails cleanly if unsupported.
+    let extracted = run_extractor(
+        Command::new("7zz")
+            .args([
+                "x".to_string(),
+                file_path.clone(),
+                format!("-o{}", squashfs_root.display()),
+                "-y".to_string(),
+                "-bso0".to_string(),
+                "-bsp0".to_string(),
+                "-ir!*.png".to_string(),
+                "-ir!*.svg".to_string(),
+                "-ir!*.desktop".to_string(),
+                "-xr!*.desktop*/".to_string(),
+                "-xr!*.svg*/".to_string(),
+                "-xr!*.png*/".to_string(),
+                "-ir0!.DirIcon".to_string(),
+            ])
+            .current_dir(&destination),
+    );
 
-    if seven_zip_works {
-        let extracted = run_extractor(
-            Command::new("7zz")
-                .args([
-                    "x".to_string(),
-                    file_path.clone(),
-                    format!("-o{}", squashfs_root.display()),
-                    "-y".to_string(),
-                    "-bso0".to_string(),
-                    "-bsp0".to_string(),
-                    "-ir!*.png".to_string(),
-                    "-ir!*.svg".to_string(),
-                    "-ir!*.desktop".to_string(),
-                    "-xr!*.desktop*/".to_string(),
-                    "-xr!*.svg*/".to_string(),
-                    "-xr!*.png*/".to_string(),
-                    "-ir0!.DirIcon".to_string(),
-                ])
-                .current_dir(&destination),
-        );
-
-        if has_desktop(&squashfs_root) {
-            let _ = extracted;
-            return Ok(squashfs_root);
-        }
-
-        let _ = fs::remove_dir_all(&squashfs_root);
+    if extracted && has_desktop(&squashfs_root) {
+        return Ok(squashfs_root);
     }
+
+    let _ = fs::remove_dir_all(&squashfs_root);
 
     if let Some(offset) = elf_appimage_offset(file) {
         let offset = offset.to_string();
@@ -1165,8 +1326,9 @@ fn find_icon(extraction_folder: &Path, icon_name: &str) -> Option<PathBuf> {
 }
 
 pub fn load_metadata(file: &Path) -> Result<Extracted> {
-    let md5 = hash::md5_file(file)?;
-    let tmp_folder = paths::extraction_dir().join(format!("gearlever_appimage_{md5}"));
+    let md5 = String::new();
+    let tmp_folder =
+        paths::extraction_dir().join(format!("gearlever_appimage_{}", paths::random_string()));
 
     if tmp_folder.exists() {
         let _ = fs::remove_dir_all(&tmp_folder);
@@ -1277,6 +1439,15 @@ mod tests {
         assert_eq!(icon_extension(&diricon), ".png");
 
         let _ = fs::remove_dir_all(&appdir);
+    }
+
+    #[test]
+    fn camel_case_app_names() {
+        assert_eq!(camel_case_name("Hedge Mod Manager"), "HedgeModManager");
+        assert_eq!(camel_case_name("PhotoCraft"), "PhotoCraft");
+        assert_eq!(camel_case_name("Z-Library"), "ZLibrary");
+        assert_eq!(camel_case_name("OpenGOAL-Launcher"), "OpenGOALLauncher");
+        assert_eq!(camel_case_name("PS5 Dump Forge"), "PS5DumpForge");
     }
 
     #[test]

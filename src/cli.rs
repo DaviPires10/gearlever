@@ -322,7 +322,7 @@ fn cmd_update(args: &[String], config: &mut Config) -> Result<i32> {
         return Ok(0);
     }
 
-    let assume_yes = args.iter().any(|arg| arg == "-y" || arg == "--yes");
+    let mut assume_yes = args.iter().any(|arg| arg == "-y" || arg == "--yes");
     let update_all = args.iter().any(|arg| arg == "--all");
     let force = args.iter().any(|arg| arg == "--force");
 
@@ -346,6 +346,8 @@ fn cmd_update(args: &[String], config: &mut Config) -> Result<i32> {
                 return Ok(0);
             }
         }
+
+        assume_yes = true;
 
         for element in appimage::list_installed() {
             if let Some(manager) = managers::check_url_for_app(&element, config)? {
@@ -599,7 +601,11 @@ fn cmd_list_updates(args: &[String], config: &mut Config) -> Result<i32> {
     let mut updates: Vec<serde_json::Value> = Vec::new();
 
     if !http::check_internet(3) {
-        println!("Internet connection not available");
+        if json_output {
+            eprintln!("Internet connection not available");
+        } else {
+            println!("Internet connection not available");
+        }
         return Ok(1);
     }
 
@@ -765,6 +771,7 @@ fn cmd_set_update_source(args: &[String], config: &mut Config) -> Result<i32> {
         embedded: None,
         element: Some(element.clone()),
         config: options.clone(),
+        cancel: Default::default(),
     };
 
     if let Err(error) = manager.validate() {
@@ -808,6 +815,7 @@ fn cmd_set_update_url(args: &[String], config: &mut Config) -> Result<i32> {
         embedded: None,
         element: None,
         config: vec![("url".to_string(), url.clone())],
+        cancel: Default::default(),
     };
     manager.validate()?;
 
@@ -823,6 +831,10 @@ fn cmd_set_update_url(args: &[String], config: &mut Config) -> Result<i32> {
 }
 
 fn cmd_fetch_updates(_args: &[String], config: &mut Config) -> Result<i32> {
+    if !http::check_internet(3) {
+        return Ok(0);
+    }
+
     let mut names = Vec::new();
 
     for element in appimage::list_installed() {

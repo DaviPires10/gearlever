@@ -345,6 +345,8 @@ impl MainWindow {
             ListEvent::Selected(element) => {
                 self.selected_files_count.set(0);
                 self.from_file.set(false);
+                self.details.set_minimal_ui(false);
+                self.window.set_resizable(true);
                 self.details.set_element(element);
                 self.set_page("details");
             }
@@ -382,6 +384,8 @@ impl MainWindow {
     fn handle_multi_install_event(self: &Rc<Self>, event: MultiInstallEvent) {
         match event {
             MultiInstallEvent::ShowDetails(element) => {
+                self.details.set_minimal_ui(false);
+                self.window.set_resizable(true);
                 self.details.set_element(element);
                 self.set_page("details");
             }
@@ -426,6 +430,9 @@ impl MainWindow {
                     }
                     self.left_button.set_visible(false);
                     self.menu_btn.set_visible(false);
+                } else {
+                    self.details.set_minimal_ui(false);
+                    self.window.set_resizable(true);
                 }
                 return;
             }
@@ -442,7 +449,7 @@ impl MainWindow {
         self.toast("Unsupported file type: Gear lever can't handle these types of files.");
     }
 
-    fn open_file_chooser(self: &Rc<Self>) {
+    pub fn open_file_chooser(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder()
             .title("Open a file")
             .modal(true)

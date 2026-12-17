@@ -4,6 +4,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::appimage::AppElement;
 use crate::config::{self, Config};
@@ -138,9 +140,22 @@ pub struct Manager {
     pub embedded: Option<String>,
     pub element: Option<AppElement>,
     pub config: Vec<(String, String)>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Manager {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn reset_cancel(&self) {
+        self.cancel.store(false, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn name(&self) -> &'static str {
         self.def.name
     }
@@ -395,11 +410,17 @@ impl Manager {
 
     fn github_is_update_available(&self) -> Result<Option<bool>> {
         let Some(target) = github_target(self)? else {
-            return Ok(if self.value("repo_filename").is_some() {
-                None
-            } else {
-                Some(false)
-            });
+            return Ok(
+                if self
+                    .value("repo_filename")
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+                {
+                    None
+                } else {
+                    Some(false)
+                },
+            );
         };
 
         let local_path = self.local_path()?;
@@ -419,6 +440,13 @@ impl Manager {
             return Ok(Some(false));
         }
 
+        let new_size = target.asset.get("size").and_then(Value::as_u64);
+        if let Some(size) = new_size {
+            if size != self.local_size()? {
+                return Ok(Some(true));
+            }
+        }
+
         let digest = target
             .asset
             .get("digest")
@@ -429,11 +457,7 @@ impl Manager {
             return Ok(Some(expected != self.local_sha256()?));
         }
 
-        let new_size = target.asset.get("size").and_then(Value::as_u64);
-        match new_size {
-            Some(size) => Ok(Some(size != self.local_size()?)),
-            None => Ok(Some(false)),
-        }
+        Ok(Some(false))
     }
 
     fn github_download(&self, status_cb: &mut dyn FnMut(f32)) -> Result<(PathBuf, String)> {
@@ -445,7 +469,7 @@ impl Manager {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing download url for Github asset"))?;
 
-        let path = download_to_temp(url, status_cb)?;
+        let path = download_to_temp(url, status_cb, &self.cancel)?;
         let id = target
             .asset
             .get("id")
@@ -457,11 +481,17 @@ impl Manager {
 
     fn gitlab_is_update_available(&self) -> Result<Option<bool>> {
         let Some(asset) = gitlab_target(self)? else {
-            return Ok(if self.value("repo_filename").is_some() {
-                None
-            } else {
-                Some(false)
-            });
+            return Ok(
+                if self
+                    .value("repo_filename")
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+                {
+                    None
+                } else {
+                    Some(false)
+                },
+            );
         };
 
         if let Some(url) = asset.get("direct_asset_url").and_then(Value::as_str) {
@@ -481,7 +511,7 @@ impl Manager {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing download url for Gitlab asset"))?;
 
-        let path = download_to_temp(url, status_cb)?;
+        let path = download_to_temp(url, status_cb, &self.cancel)?;
         let id = asset
             .get("id")
             .map(|value| value.to_string().trim_matches('"').to_string())
@@ -492,11 +522,17 @@ impl Manager {
 
     fn codeberg_is_update_available(&self) -> Result<Option<bool>> {
         let Some(asset) = codeberg_target(self)? else {
-            return Ok(if self.value("repo_filename").is_some() {
-                None
-            } else {
-                Some(false)
-            });
+            return Ok(
+                if self
+                    .value("repo_filename")
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+                {
+                    None
+                } else {
+                    Some(false)
+                },
+            );
         };
 
         let new_size = asset.get("size").and_then(Value::as_u64);
@@ -515,7 +551,7 @@ impl Manager {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing download url for Codeberg asset"))?;
 
-        let path = download_to_temp(url, status_cb)?;
+        let path = download_to_temp(url, status_cb, &self.cancel)?;
         let id = asset
             .get("id")
             .map(|value| value.to_string().trim_matches('"').to_string())
@@ -526,11 +562,17 @@ impl Manager {
 
     fn forgejo_is_update_available(&self) -> Result<Option<bool>> {
         let Some(asset) = forgejo_target(self)? else {
-            return Ok(if self.value("repo_filename").is_some() {
-                None
-            } else {
-                Some(false)
-            });
+            return Ok(
+                if self
+                    .value("repo_filename")
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+                {
+                    None
+                } else {
+                    Some(false)
+                },
+            );
         };
 
         let new_size = asset.get("size").and_then(Value::as_u64);
@@ -549,7 +591,7 @@ impl Manager {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing download url for Forgejo asset"))?;
 
-        let path = download_to_temp(url, status_cb)?;
+        let path = download_to_temp(url, status_cb, &self.cancel)?;
         let id = asset
             .get("id")
             .map(|value| value.to_string().trim_matches('"').to_string())
@@ -577,7 +619,7 @@ impl Manager {
         fs::create_dir_all(&folder)?;
         let destination = folder.join(format!("{}.appimage", paths::random_string()));
 
-        let output = Command::new("curl")
+        let mut child = Command::new("curl")
             .args([
                 "--silent",
                 "--show-error",
@@ -587,9 +629,24 @@ impl Manager {
                 &destination.to_string_lossy(),
                 &remote,
             ])
-            .output()?;
+            .spawn()?;
 
-        if !output.status.success() {
+        let status = loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&destination);
+                bail!("Download interrupted");
+            }
+
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+
+        if !status.success() {
             bail!("FTP download failed for {remote}");
         }
 
@@ -597,6 +654,201 @@ impl Manager {
 
         let md5 = hash::md5_file(&destination)?;
         Ok((destination, md5))
+    }
+}
+
+fn legacy_github_url(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (netloc, path) = rest.split_once('/')?;
+
+    if netloc != "github.com" {
+        return None;
+    }
+
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+
+    if parts.len() < 6 || parts[2] != "releases" || parts[3] != "download" {
+        return None;
+    }
+
+    Some((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[5].to_string(),
+    ))
+}
+
+fn legacy_release_url(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (netloc, path) = rest.split_once('/')?;
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+
+    if parts.len() < 3 {
+        return None;
+    }
+
+    Some((
+        netloc.to_string(),
+        format!("{}/{}", parts[0], parts[1]),
+        parts.last().unwrap_or(&"").to_string(),
+    ))
+}
+
+fn legacy_value(config: Option<&Value>, key: &str) -> String {
+    config
+        .and_then(|config| config.get(key))
+        .map(|value| match value {
+            Value::String(text) => text.clone(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+fn legacy_bool(config: Option<&Value>, key: &str) -> bool {
+    config
+        .and_then(|config| config.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Translate a pre-3.0 per-app update configuration into the format used by the
+/// current update manager sections.
+pub fn migrate_legacy(
+    manager_name: &str,
+    update_url: Option<&str>,
+    update_manager_config: Option<&Value>,
+) -> Option<(&'static str, Vec<(String, String)>)> {
+    let old = update_manager_config.filter(|value| value.is_object());
+
+    match manager_name {
+        "StaticFileUpdater" => update_url.map(|url| {
+            (
+                "StaticFileUpdater",
+                vec![("url".to_string(), url.to_string())],
+            )
+        }),
+        "GithubUpdater" => {
+            if old.is_some() {
+                let repo_url = legacy_value(old, "repo_url");
+                let path = repo_url
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&repo_url)
+                    .split_once('/')
+                    .map(|(_, path)| path)
+                    .unwrap_or("");
+                let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+                let repo = if parts.len() >= 2 {
+                    format!("{}/{}", parts[0], parts[1])
+                } else {
+                    String::new()
+                };
+
+                return Some((
+                    "GithubUpdater",
+                    vec![
+                        (
+                            "allow_prereleases".to_string(),
+                            legacy_bool(old, "allow_prereleases").to_string(),
+                        ),
+                        ("repo".to_string(), repo),
+                        (
+                            "repo_filename".to_string(),
+                            legacy_value(old, "repo_filename"),
+                        ),
+                    ],
+                ));
+            }
+
+            update_url
+                .and_then(legacy_github_url)
+                .map(|(username, repo, filename)| {
+                    (
+                        "GithubUpdater",
+                        vec![
+                            ("allow_prereleases".to_string(), "false".to_string()),
+                            ("repo".to_string(), format!("{username}/{repo}")),
+                            ("repo_filename".to_string(), filename),
+                        ],
+                    )
+                })
+        }
+        "GitlabUpdater" => {
+            if old.is_some() {
+                return Some((
+                    "GitlabUpdater",
+                    vec![
+                        ("repo_url".to_string(), legacy_value(old, "repo_url")),
+                        (
+                            "repo_filename".to_string(),
+                            legacy_value(old, "repo_filename"),
+                        ),
+                    ],
+                ));
+            }
+
+            update_url
+                .and_then(legacy_release_url)
+                .map(|(netloc, repo, filename)| {
+                    (
+                        "GitlabUpdater",
+                        vec![
+                            ("repo_url".to_string(), format!("https://{netloc}/{repo}")),
+                            ("repo_filename".to_string(), filename),
+                        ],
+                    )
+                })
+        }
+        "CodebergUpdater" => {
+            update_url
+                .and_then(legacy_release_url)
+                .map(|(_netloc, repo, filename)| {
+                    (
+                        "CodebergUpdater",
+                        vec![
+                            (
+                                "allow_prereleases".to_string(),
+                                legacy_bool(old, "allow_prereleases").to_string(),
+                            ),
+                            ("repo".to_string(), repo),
+                            ("repo_filename".to_string(), filename),
+                        ],
+                    )
+                })
+        }
+        "FTPUpdater" => old.map(|old| {
+            (
+                "FTPUpdater",
+                vec![
+                    ("url".to_string(), legacy_value(Some(old), "url")),
+                    ("filename".to_string(), legacy_value(Some(old), "filename")),
+                ],
+            )
+        }),
+        "ForgejoUpdater" => {
+            if old.is_none() {
+                return None;
+            }
+
+            update_url
+                .and_then(legacy_release_url)
+                .map(|(netloc, repo, filename)| {
+                    (
+                        "ForgejoUpdater",
+                        vec![
+                            (
+                                "allow_prereleases".to_string(),
+                                legacy_bool(old, "allow_prereleases").to_string(),
+                            ),
+                            ("repo_url".to_string(), format!("https://{netloc}/{repo}")),
+                            ("repo_filename".to_string(), filename),
+                        ],
+                    )
+                })
+        }
+        _ => None,
     }
 }
 
@@ -613,6 +865,7 @@ pub fn check_url_for_app(el: &AppElement, config: &mut Config) -> Result<Option<
             embedded: None,
             element: Some(el.clone()),
             config: app_config,
+            cancel: Default::default(),
         }));
     }
 
@@ -623,6 +876,7 @@ pub fn check_url_for_app(el: &AppElement, config: &mut Config) -> Result<Option<
                 embedded: Some(embedded),
                 element: Some(el.clone()),
                 config: app_config,
+                cancel: Default::default(),
             }));
         }
     }
@@ -630,7 +884,35 @@ pub fn check_url_for_app(el: &AppElement, config: &mut Config) -> Result<Option<
     Ok(None)
 }
 
+fn embedded_url_from_text(text: &str) -> Option<String> {
+    if let Some(position) = text.find("gh-releases-zsync|") {
+        if let Some(url) = extract_line(text[position..].as_bytes()) {
+            if let Some(end) = url.find(".zsync") {
+                return Some(url[..end + ".zsync".len()].to_string());
+            }
+        }
+    }
+
+    if let Some(position) = text.find("zsync|http") {
+        return extract_line(text[position..].as_bytes());
+    }
+
+    None
+}
+
 pub fn check_app_embedded_url(file_path: &str) -> Result<Option<String>> {
+    // `readelf` only reads the `.upd_info` section. Scanning whole AppImages is
+    // far slower and made listing installed apps take tens of seconds.
+    if let Ok(output) = Command::new("readelf")
+        .args(["--string-dump=.upd_info", "--wide", file_path])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).replace('\n', " ");
+            return Ok(embedded_url_from_text(&text));
+        }
+    }
+
     const GITHUB_PREFIX: &[u8] = b"gh-releases-zsync|";
     const ZSYNC_PREFIX: &[u8] = b"zsync|http";
 
@@ -762,14 +1044,18 @@ fn join_url(base: &str, relative: &str) -> String {
 
 fn download_static(manager: &Manager, status_cb: &mut dyn FnMut(f32)) -> Result<PathBuf> {
     let url = static_download_url(manager)?;
-    download_to_temp(&url, status_cb)
+    download_to_temp(&url, status_cb, &manager.cancel)
 }
 
-fn download_to_temp(url: &str, status_cb: &mut dyn FnMut(f32)) -> Result<PathBuf> {
+fn download_to_temp(
+    url: &str,
+    status_cb: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
     let folder = paths::downloads_dir();
     fs::create_dir_all(&folder)?;
     let destination = folder.join(format!("{}.appimage", paths::random_string()));
-    http::download(url, &destination, status_cb)?;
+    http::download(url, &destination, status_cb, cancel)?;
 
     Ok(destination)
 }
@@ -899,8 +1185,7 @@ fn github_target(manager: &Manager) -> Result<Option<GithubTarget>> {
 
     let data = match http::get_json(&url) {
         Ok(data) => data,
-        Err(error) => {
-            eprintln!("{error}");
+        Err(_error) => {
             return Ok(None);
         }
     };
@@ -1016,8 +1301,7 @@ fn gitlab_target(manager: &Manager) -> Result<Option<Value>> {
 
     let data = match http::get_json(&url) {
         Ok(data) => data,
-        Err(error) => {
-            eprintln!("{error}");
+        Err(_error) => {
             return Ok(None);
         }
     };
@@ -1066,8 +1350,7 @@ fn codeberg_target(manager: &Manager) -> Result<Option<Value>> {
 
     let data = match http::get_json(&url) {
         Ok(data) => data,
-        Err(error) => {
-            eprintln!("{error}");
+        Err(_error) => {
             return Ok(None);
         }
     };
@@ -1124,8 +1407,7 @@ fn forgejo_target(manager: &Manager) -> Result<Option<Value>> {
 
     let data = match http::get_json(&url) {
         Ok(data) => data,
-        Err(error) => {
-            eprintln!("{error}");
+        Err(_error) => {
             return Ok(None);
         }
     };
@@ -1337,6 +1619,76 @@ mod tests {
             &url[..end + 6],
             "gh-releases-zsync|user|repo|latest|App-*x86_64.AppImage.zsync"
         );
+    }
+
+    #[test]
+    fn parses_embedded_urls_from_readelf_output() {
+        let github = "String dump of section '.upd_info': [ 0] \
+                      gh-releases-zsync|user|repo|latest|App-x86_64.AppImage.zsync ";
+        assert_eq!(
+            embedded_url_from_text(github).as_deref(),
+            Some("gh-releases-zsync|user|repo|latest|App-x86_64.AppImage.zsync")
+        );
+
+        let static_url = "String dump of section '.upd_info': [ 0] \
+                          zsync|https://example.org/App.AppImage.zsync ";
+        assert_eq!(
+            embedded_url_from_text(static_url).as_deref(),
+            Some("zsync|https://example.org/App.AppImage.zsync")
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_update_configs() {
+        let (name, values) = migrate_legacy(
+            "GithubUpdater",
+            Some("https://github.com/user/repo/releases/download/v1/App.AppImage"),
+            None,
+        )
+        .expect("github migration");
+        assert_eq!(name, "GithubUpdater");
+        assert!(values.contains(&("repo".to_string(), "user/repo".to_string())));
+        assert!(values.contains(&("repo_filename".to_string(), "App.AppImage".to_string())));
+
+        let (name, values) = migrate_legacy(
+            "GitlabUpdater",
+            Some("https://gitlab.com/user/repo/-/releases/download/v1/App.AppImage"),
+            None,
+        )
+        .expect("gitlab migration");
+        assert_eq!(name, "GitlabUpdater");
+        assert!(values.contains(&(
+            "repo_url".to_string(),
+            "https://gitlab.com/user/repo".to_string()
+        )));
+
+        let (name, values) = migrate_legacy(
+            "CodebergUpdater",
+            Some("https://codeberg.org/user/repo/releases/download/v1/App.AppImage"),
+            None,
+        )
+        .expect("codeberg migration");
+        assert_eq!(name, "CodebergUpdater");
+        assert!(values.contains(&("repo".to_string(), "user/repo".to_string())));
+
+        let old = serde_json::json!({
+            "url": "ftp://example.org/pub",
+            "filename": "App-*.AppImage"
+        });
+        let (name, values) = migrate_legacy("FTPUpdater", None, Some(&old)).expect("ftp migration");
+        assert_eq!(name, "FTPUpdater");
+        assert!(values.contains(&("filename".to_string(), "App-*.AppImage".to_string())));
+
+        let old = serde_json::json!({
+            "repo_url": "https://github.com/user/repo",
+            "repo_filename": "App-*.AppImage",
+            "allow_prereleases": true
+        });
+        let (name, values) =
+            migrate_legacy("GithubUpdater", None, Some(&old)).expect("github legacy migration");
+        assert_eq!(name, "GithubUpdater");
+        assert!(values.contains(&("repo".to_string(), "user/repo".to_string())));
+        assert!(values.contains(&("allow_prereleases".to_string(), "true".to_string())));
     }
 
     #[test]

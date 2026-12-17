@@ -368,6 +368,7 @@ pub struct MultiUpdate {
     cancel_btn: gtk::Button,
     rows: RefCell<Vec<UpdateRow>>,
     green_light: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     handler: RefCell<Option<Box<dyn Fn(MultiUpdateEvent)>>>,
     ui: RefCell<Option<util::UiChannel<Self>>>,
 }
@@ -416,6 +417,7 @@ impl MultiUpdate {
             cancel_btn,
             rows: RefCell::new(Vec::new()),
             green_light: Arc::new(AtomicBool::new(true)),
+            cancel: Arc::new(AtomicBool::new(false)),
             handler: RefCell::new(None),
             ui: RefCell::new(None),
         });
@@ -426,6 +428,7 @@ impl MultiUpdate {
         page.cancel_btn.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
                 page.green_light.store(false, Ordering::Relaxed);
+                page.cancel.store(true, Ordering::Relaxed);
             }
         });
 
@@ -452,6 +455,7 @@ impl MultiUpdate {
 
     pub fn start(self: &Rc<Self>) {
         self.green_light.store(true, Ordering::Relaxed);
+        self.cancel.store(false, Ordering::Relaxed);
         self.progress.set_fraction(0.0);
 
         while let Some(child) = self.list.first_child() {
@@ -461,6 +465,7 @@ impl MultiUpdate {
 
         let ui = self.ui();
         let green_light = self.green_light.clone();
+        let cancel = self.cancel.clone();
 
         std::thread::spawn(move || {
             let mut updatable = Vec::new();
@@ -484,7 +489,8 @@ impl MultiUpdate {
 
             let total = updatable.len();
 
-            for (index, (element, manager)) in updatable.into_iter().enumerate() {
+            for (index, (element, mut manager)) in updatable.into_iter().enumerate() {
+                manager.cancel = cancel.clone();
                 let ui_row = ui.clone();
                 let element_for_row = element.clone();
 
